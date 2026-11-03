@@ -6,6 +6,74 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <poll.h>
+
+#define MAX_CLIENTS 32
+#define EVENT_CAPACITY 64
+#define BUFFER_SIZE 1024
+typedef struct {
+	int client_fd;
+	size_t length;
+	char data[BUFFER_SIZE];
+} Event;
+
+// Fixed Ring Buffer
+typedef struct {
+	Event items[EVENT_CAPACITY];
+	size_t head;
+	size_t tail;
+	size_t count;
+} EventQueue;
+
+
+// Helper Functions
+int send_all(int fd, const char *data, size_t length) {
+    size_t sent = 0;
+
+    while (sent < length) {
+        ssize_t result = send(fd, data + sent, length - sent, MSG_NOSIGNAL);
+
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        if (result <= 0) {
+            return -1;
+        }
+
+        sent += (size_t)result;
+    }
+
+    return 0;
+}
+
+int enqueue(EventQueue* queue, int client_fd, const char* data, size_t length)
+{
+	if (queue->count == EVENT_CAPACITY || length > BUFFER_SIZE)
+	{
+		return -1;
+	}
+
+	Event* event = &queue->items[queue->tail];
+	event->client_fd = client_fd;
+	event->length = length;
+	memcpy(event->data, data, length);
+
+	queue->tail = (queue->tail + 1) % EVENT_CAPACITY;
+	queue->count++;
+	return 0;
+}
+
+int dequeue(EventQueue* queue, Event* event)
+{
+	if (queue->count == 0){
+		return 0;
+	}
+
+	*event = queue->items[queue->head];
+	queue->head = (queue->head +1) % EVENT_CAPACITY;
+	queue->count--;
+	return 1;
+}
 
 int main() {
 	// Disable output buffering
@@ -51,29 +119,105 @@ int main() {
 	}
 	
 	printf("Waiting for a client to connect...\n");
-	client_addr_len = sizeof(client_addr);
-	
-	int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, &client_addr_len);
-	
-	if (client_fd == -1){
-		printf("Accept failed: %s \n", strerror(errno));
-		return 1;
-	}
-	
-	printf("Client connected\n");
 
-	char buffer[1024];
-	
-	const char *response = "+PONG\r\n";
-	while (1){
-		ssize_t bytes_read = recv(client_fd, buffer, sizeof(buffer), 0);
-		if (bytes_read <= 0) break;
-		if (send(client_fd, response, strlen(response), 0) == -1){
-			printf("Send failed: %s \n", strerror(errno));
+
+	int clients[MAX_CLIENTS];
+	for(int i= 0; i < MAX_CLIENTS;i++){
+		clients[i] = -1;
+	}
+
+	EventQueue queue = {0};
+	struct pollfd poll_fds[MAX_CLIENTS + 1];
+
+	poll_fds[0].fd = server_fd;
+		poll_fds[0].events = POLLIN;
+		poll_fds[0].revents = 0;
+
+	while(1){
+		for (int i = 0; i < MAX_CLIENTS; i++){
+			poll_fds[i+1].fd = clients[i];
+			poll_fds[i+1].events = POLLIN;
+			poll_fds[i+1].revents = 0;
 		}
+		int ready = poll(poll_fds, MAX_CLIENTS + 1, -1);
+		if (ready < 0){
+			if (errno == EINTR){
+				continue;
+			}
+			perror("poll");
+			return 1;
+		}
+
+		/* A readable listening socket means a client is waiting to connect. */
+		if (poll_fds[0].revents & POLLIN){
+			struct sockaddr_in client_addr;
+			socklen_t client_addr_len = sizeof(client_addr);
+			int client_fd = accept(server_fd, (struct sockaddr*)& client_addr, &client_addr_len);
+
+			if (client_fd < 0){
+				perror("accept");
+			}else{
+				int slot;
+				for (slot = 0; slot < MAX_CLIENTS; slot++){
+					if (clients[slot] == -1){
+						break;
+					}
+				}
+
+				if (slot == MAX_CLIENTS){
+					close(client_fd);
+				}else{
+					clients[slot] = client_fd;
+					printf("Client connected\n");
+				}
+			}
+		}
+
+		/* Read from clients that poll() reported as ready. */
+		for(int i = 0; i < MAX_CLIENTS; i++){
+			int client_fd = clients[i];
+			short events = poll_fds[i+1].revents;
+
+			if (client_fd == -1 || !(events & (POLLIN | POLLHUP | POLLERR))){
+				continue;
+			}
+
+			char buffer[BUFFER_SIZE];
+			ssize_t bytes_read = recv(client_fd, buffer, sizeof(buffer), 0);
+
+			if (bytes_read > 0){
+				if (enqueue(&queue, client_fd, buffer, (size_t)bytes_read) < 0){
+					fprintf(stderr, "Event queue if full\n");
+					return 1;
+				}
+			}else{
+				if (bytes_read < 0){
+					perror("recv");
+				}
+				close(client_fd);
+				clients[i] = -1;
+			}
+		}
+
+		/* Process queued events. For now, every event gets the same response. */
+		Event event;
+		while(dequeue(&queue, &event)){
+			const char response[] = "+PONG\r\n";
+
+			if (send_all(event.client_fd, response, sizeof(response) - 1) < 0){
+				perror("send");
+				for(int i = 0; i < MAX_CLIENTS;i++){
+					if (clients[i] == event.client_fd){
+						close(clients[i]);
+						clients[i] = -1;
+						break;
+					}
+				}
+			}
+		}
+
 	}
 
-	close(client_fd);
 	close(server_fd);
 
 	return 0;
