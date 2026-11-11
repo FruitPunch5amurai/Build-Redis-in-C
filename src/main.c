@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <poll.h>
 
+#include "hashmap.h"
 #define MAX_CLIENTS 32
 #define EVENT_CAPACITY 64
 #define BUFFER_SIZE 1024
@@ -24,6 +25,7 @@ typedef struct {
 	size_t tail;
 	size_t count;
 } EventQueue;
+
 
 
 // Helper Functions
@@ -68,7 +70,7 @@ static int read_resp_integer(const char **cursor, const char *end, long *value) 
     return 0;
 }
 
-static int read_resp_bulk(const char **cursor, const char *end, char *buffer, size_t buffer_size) {
+static int read_resp_bulk(const char **cursor, const char *end, char **buffer) {
     if (*cursor >= end || **cursor != '$') {
         return -1;
     }
@@ -80,16 +82,17 @@ static int read_resp_bulk(const char **cursor, const char *end, char *buffer, si
         return -1;
     }
 
-    if ((size_t)length >= buffer_size) {
-        return -1;
-    }
-
     if ((size_t)(end - *cursor) < (size_t)length + 2) {
         return -1;
     }
 
-    memcpy(buffer, *cursor, (size_t)length);
-    buffer[length] = '\0';
+	*buffer = malloc((size_t)length + 1);
+	if (*buffer == NULL){
+		return -1;
+	}
+
+    memcpy(*buffer, *cursor, (size_t)length);
+    (*buffer)[length] = '\0';
     *cursor += (size_t)length;
 
     if (memcmp(*cursor, "\r\n", 2) != 0) {
@@ -100,60 +103,77 @@ static int read_resp_bulk(const char **cursor, const char *end, char *buffer, si
     return 0;
 }
 
-static int parse_redis_command(const char *data, size_t length, char *command, size_t command_size, char *arg, size_t arg_size) {
+static int parse_redis_command(const char *data, size_t length, char*** argv_out, size_t *argc_out) {
     if (data == NULL || length == 0 || data[0] != '*') {
         return -1;
     }
 
     const char *cursor = data + 1;
-    long argc = 0;
+	long argc;
 
     if (read_resp_integer(&cursor, data + length, &argc) != 0 || argc <= 0) {
         return -1;
     }
 
-    if (read_resp_bulk(&cursor, data + length, command, command_size) != 0) {
-        return -1;
-    }
+	char** argv = calloc((size_t) argc, sizeof(*argv));
+	if (argv == NULL)
+	{
+		return -1;
+	}
 
-    if (argc >= 2) {
-        if (read_resp_bulk(&cursor, data + length, arg, arg_size) != 0) {
-            return -1;
-        }
-    } else {
-        arg[0] = '\0';
-    }
+	for(size_t i = 0; i < (size_t)argc; i++)
+	{
+		if (read_resp_bulk(&cursor, data + length, &argv[i]) != 0) {
+			// Free already allocated strings
+			for (int j = 0; j < i; j++)
+			{
+				free(argv[j]);
+			}
+			free (argv);
+        	return -1;
+	    }	
+	}
+
+	*argv_out = argv;
+	*argc_out = argc;
 
     return 0;
 }
 
-static int build_response_from_event(const char *data, size_t length, char *response, size_t response_size) {
-    char command[128] = {0};
-    char arg[512] = {0};
+static int build_response_from_event(const char *data, size_t length, char *response, size_t response_size, HashMap* hashmap) {
 
-    if (parse_redis_command(data, length, command, sizeof(command), arg, sizeof(arg)) != 0) {
+	char** argv = NULL;
+	size_t argc = 0;
+
+    if (parse_redis_command(data, length, &argv, &argc) != 0) {
         snprintf(response, response_size, "-ERR invalid command\r\n");
         return 0;
     }
 
-    if (strcmp(command, "PING") == 0) {
+    if (strcmp(argv[0], "PING") == 0) {
         snprintf(response, response_size, "+PONG\r\n");
         return 0;
     }
 
-    if (strcmp(command, "ECHO") == 0) {
-        size_t arg_length = strlen(arg);
-        snprintf(response, response_size, "$%zu\r\n%s\r\n", arg_length, arg);
+    if (strcmp(argv[0], "ECHO") == 0) {
+        size_t arg_length = strlen(argv[1]);
+        snprintf(response, response_size, "$%zu\r\n%s\r\n", arg_length, argv[1]);
         return 0;
     }
 
-    if (strcmp(command, "SET") == 0) {
+    if (strcmp(argv[0], "SET") == 0) {
+		hashmap_put(hashmap, argv[1], argv[2]);
         snprintf(response, response_size, "+OK\r\n");
         return 0;
     }
 
-    if (strcmp(command, "GET") == 0) {
-        snprintf(response, response_size, "$-1\r\n");
+    if (strcmp(argv[0], "GET") == 0) {
+		char* v = hashmap_get(hashmap, argv[1]);
+		if (v == NULL)
+	        snprintf(response, response_size, "$-1\r\n");
+		else
+	        snprintf(response, response_size, "$%zu\r\n%s\r\n", strlen(v), v);
+			
         return 0;
     }
 
@@ -248,6 +268,14 @@ int main() {
 		poll_fds[0].events = POLLIN;
 		poll_fds[0].revents = 0;
 
+
+	// Hashmap
+	HashMap *hashmap = create_hashmap();	
+	if (hashmap == NULL){
+		perror("create_hashmap");
+		return 1;
+	}
+
 	while(1){
 		for (int i = 0; i < MAX_CLIENTS; i++){
 			poll_fds[i+1].fd = clients[i];
@@ -318,7 +346,7 @@ int main() {
 		Event event;
 		while(dequeue(&queue, &event)){
 			char response[BUFFER_SIZE] = {0};
-			build_response_from_event(event.data, event.length, response, sizeof(response));
+			build_response_from_event(event.data, event.length, response, sizeof(response), hashmap);
 
 			if (send_all(event.client_fd, response, strlen(response)) < 0){
 				perror("send");
