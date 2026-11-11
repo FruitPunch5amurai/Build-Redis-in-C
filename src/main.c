@@ -46,6 +46,121 @@ int send_all(int fd, const char *data, size_t length) {
     return 0;
 }
 
+static int read_resp_integer(const char **cursor, const char *end, long *value) {
+    if (*cursor >= end) {
+        return -1;
+    }
+
+    errno = 0;
+    char *endptr = NULL;
+    long parsed = strtol(*cursor, &endptr, 10);
+
+    if (endptr == *cursor || errno == ERANGE) {
+        return -1;
+    }
+
+    if ((size_t)(end - endptr) < 2 || memcmp(endptr, "\r\n", 2) != 0) {
+        return -1;
+    }
+
+    *cursor = endptr + 2;
+    *value = parsed;
+    return 0;
+}
+
+static int read_resp_bulk(const char **cursor, const char *end, char *buffer, size_t buffer_size) {
+    if (*cursor >= end || **cursor != '$') {
+        return -1;
+    }
+
+    (*cursor)++;
+
+    long length = 0;
+    if (read_resp_integer(cursor, end, &length) != 0 || length < 0) {
+        return -1;
+    }
+
+    if ((size_t)length >= buffer_size) {
+        return -1;
+    }
+
+    if ((size_t)(end - *cursor) < (size_t)length + 2) {
+        return -1;
+    }
+
+    memcpy(buffer, *cursor, (size_t)length);
+    buffer[length] = '\0';
+    *cursor += (size_t)length;
+
+    if (memcmp(*cursor, "\r\n", 2) != 0) {
+        return -1;
+    }
+
+    *cursor += 2;
+    return 0;
+}
+
+static int parse_redis_command(const char *data, size_t length, char *command, size_t command_size, char *arg, size_t arg_size) {
+    if (data == NULL || length == 0 || data[0] != '*') {
+        return -1;
+    }
+
+    const char *cursor = data + 1;
+    long argc = 0;
+
+    if (read_resp_integer(&cursor, data + length, &argc) != 0 || argc <= 0) {
+        return -1;
+    }
+
+    if (read_resp_bulk(&cursor, data + length, command, command_size) != 0) {
+        return -1;
+    }
+
+    if (argc >= 2) {
+        if (read_resp_bulk(&cursor, data + length, arg, arg_size) != 0) {
+            return -1;
+        }
+    } else {
+        arg[0] = '\0';
+    }
+
+    return 0;
+}
+
+static int build_response_from_event(const char *data, size_t length, char *response, size_t response_size) {
+    char command[128] = {0};
+    char arg[512] = {0};
+
+    if (parse_redis_command(data, length, command, sizeof(command), arg, sizeof(arg)) != 0) {
+        snprintf(response, response_size, "-ERR invalid command\r\n");
+        return 0;
+    }
+
+    if (strcmp(command, "PING") == 0) {
+        snprintf(response, response_size, "+PONG\r\n");
+        return 0;
+    }
+
+    if (strcmp(command, "ECHO") == 0) {
+        size_t arg_length = strlen(arg);
+        snprintf(response, response_size, "$%zu\r\n%s\r\n", arg_length, arg);
+        return 0;
+    }
+
+    if (strcmp(command, "SET") == 0) {
+        snprintf(response, response_size, "+OK\r\n");
+        return 0;
+    }
+
+    if (strcmp(command, "GET") == 0) {
+        snprintf(response, response_size, "$-1\r\n");
+        return 0;
+    }
+
+    snprintf(response, response_size, "-ERR unknown command\r\n");
+    return 0;
+}
+
 int enqueue(EventQueue* queue, int client_fd, const char* data, size_t length)
 {
 	if (queue->count == EVENT_CAPACITY || length > BUFFER_SIZE)
@@ -199,12 +314,13 @@ int main() {
 			}
 		}
 
-		/* Process queued events. For now, every event gets the same response. */
+		/* Process queued events and generate a command-specific response. */
 		Event event;
 		while(dequeue(&queue, &event)){
-			const char response[] = "+PONG\r\n";
+			char response[BUFFER_SIZE] = {0};
+			build_response_from_event(event.data, event.length, response, sizeof(response));
 
-			if (send_all(event.client_fd, response, sizeof(response) - 1) < 0){
+			if (send_all(event.client_fd, response, strlen(response)) < 0){
 				perror("send");
 				for(int i = 0; i < MAX_CLIENTS;i++){
 					if (clients[i] == event.client_fd){
