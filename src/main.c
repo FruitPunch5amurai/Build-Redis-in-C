@@ -6,7 +6,9 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
-#include <hashmap.h>
+#include <poll.h>
+
+#include "hashmap.h"
 
 int main() {
 	// Disable output buffering
