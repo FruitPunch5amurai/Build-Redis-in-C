@@ -260,10 +260,10 @@ int build_response_from_event(const char *data, size_t length, char *response, s
 			{
 				if (strcmp(argv[3], "EX") == 0)
 				{
-					hashmap_put(hashmap, argv[1], argv[2], (int)expiry * 1000);
+					hashmap_put(hashmap, argv[1], argv[2], expiry * 1000);
 				}
 				else{
-					hashmap_put(hashmap, argv[1], argv[2], (int)expiry);
+					hashmap_put(hashmap, argv[1], argv[2], expiry);
 				}
 			}
 		}

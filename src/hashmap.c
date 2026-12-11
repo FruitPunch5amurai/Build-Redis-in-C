@@ -9,7 +9,7 @@
 typedef struct HashNode {
     char *key;
     char *value;
-    int expiryMS;
+    long expiryMS;
     int64_t timeAddedMS;
     struct HashNode *next;
 } HashNode;
@@ -44,7 +44,7 @@ HashMap *create_hashmap() {
     return map;
 }
 
-int hashmap_put(HashMap *map, const char *key, const char *value, int expiry) {
+int hashmap_put(HashMap *map, const char *key, const char *value, long expiry) {
     unsigned int index = hash(key);
     HashNode *current = map->table[index];
 
@@ -87,7 +87,7 @@ int hashmap_isExpired(HashMap *map, const char * key){
     HashNode* current = map->table[slot];
     while(current != NULL){
         if (strcmp(current->key, key) == 0){
-            
+
             if (current->expiryMS < 0)
                 return -1;
     
