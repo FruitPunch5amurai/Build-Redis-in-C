@@ -53,6 +53,8 @@ int hashmap_put(HashMap *map, const char *key, const char *value, int expiry) {
         if(strcmp(current->key, key) == 0){
             free(current->value);
             current->value = strdup(value);
+            current->expiryMS = expiry;
+            current->timeAddedMS = (expiry < 0) ? 0 : current_time_millis();
             return 1;
         }
         current = current->next;
@@ -85,12 +87,15 @@ int hashmap_isExpired(HashMap *map, const char * key){
     HashNode* current = map->table[slot];
     while(current != NULL){
         if (strcmp(current->key, key) == 0){
-            if (current_time_millis() < current->timeAddedMS + current->expiryMS)
-            {
+            
+            if (current->expiryMS < 0)
                 return -1;
-            }
-            break;
+    
+            int64_t deadline = current->timeAddedMS + (int64_t)current->expiryMS;
+
+            return current_time_millis() < deadline ? -1 : 0;
         }
+
         current = current->next;
     }
     return 0;
