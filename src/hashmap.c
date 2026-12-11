@@ -41,7 +41,8 @@ int hashmap_put(HashMap *map, const char *key, const char *value) {
     // Check if the key already exists and update its value
     while(current != NULL){
         if(strcmp(current->key, key) == 0){
-            current->value = value;
+            free(current->value);
+            current->value = strdup(value);
             return 1;
         }
         current = current->next;
@@ -74,6 +75,7 @@ void hashmap_free(HashMap* map){
             HashNode* temp = current;
             current = current->next;
             free (temp->key);
+            free(temp->value);
             free(temp);
         }
     }
