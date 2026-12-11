@@ -234,41 +234,48 @@ int build_response_from_event(const char *data, size_t length, char *response, s
 
 	if (strcmp(argv[0], "SET") == 0)
 	{
-		if (argc > 3)
+		if (argc == 3)
 		{
-			if (argc < 5)
+			hashmap_put(hashmap, argv[1], argv[2], -1);
+		}
+		else if (argc == 5)
+		{
+			char *endptr;
+			errno = 0;
+			long expiry = strtol(argv[4], &endptr, 10);
+
+			if (endptr == argv[4] || *endptr != '\0' ||
+			    errno == ERANGE || expiry < 0)
 			{
-				snprintf(response, response_size, "-SET command needs a 4th argument if adding options\r\n");
+				snprintf(response, response_size, "-ERR invalid expire time\r\n");
 				return 0;
 			}
-			char *endptr;
-			long expiry = strtol(argv[4], &endptr, 10);
-			// Check for conversion errors
-			if (endptr == argv[4])
+
+			if (strcmp(argv[3], "EX") == 0)
 			{
-				printf("No digits were found.\n");
+				if (expiry > LONG_MAX / 1000)
+				{
+					snprintf(response, response_size, "-ERR invalid expire time\r\n");
+					return 0;
+				}
+				hashmap_put(hashmap, argv[1], argv[2], expiry * 1000);
 			}
-			else if (*endptr != '\0')
+			else if (strcmp(argv[3], "PX") == 0)
 			{
-				printf("Trailing non-numeric characters: %s\n", endptr);
-			}
-			else if ((errno == ERANGE && (expiry == LONG_MAX || expiry == LONG_MIN)) || expiry > INT_MAX || expiry < INT_MIN)
-			{
-				printf("Value out of int range.\n");
+				hashmap_put(hashmap, argv[1], argv[2], expiry);
 			}
 			else
 			{
-				if (strcmp(argv[3], "EX") == 0)
-				{
-					hashmap_put(hashmap, argv[1], argv[2], expiry * 1000);
-				}
-				else{
-					hashmap_put(hashmap, argv[1], argv[2], expiry);
-				}
+				snprintf(response, response_size, "-ERR syntax error\r\n");
+				return 0;
 			}
 		}
+		else
+		{
+			snprintf(response, response_size, "-ERR syntax error\r\n");
+			return 0;
+		}
 
-		hashmap_put(hashmap, argv[1], argv[2], -1);
 		snprintf(response, response_size, "+OK\r\n");
 		return 0;
 	}

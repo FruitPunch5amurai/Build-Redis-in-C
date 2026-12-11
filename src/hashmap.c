@@ -22,7 +22,7 @@ int64_t current_time_millis(void)
 {
 	struct timespec ts;
 	timespec_get(&ts, TIME_UTC);
-	return (int64_t)ts.tv_sec * 1000 | ts.tv_nsec / 1000000;
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 // DJB2 Hash Function (A classic, effective string hashing algorithm)
